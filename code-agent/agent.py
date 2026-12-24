@@ -2,7 +2,8 @@ import os
 from openai_adapter import Anthropic
 from dotenv import load_dotenv
 
-from tools import TOOLS, execute_tool
+from tools import TOOLS
+from runtime import AgentRuntime
 
 # 加载 env 环境变量
 load_dotenv(override=True)
@@ -24,48 +25,61 @@ SYSTEM = (
 )
 
 def agent_loop(messages: list, max_turns: int = 10) -> str:
-    for turn in range(1, max_turns+1):
+    rt = AgentRuntime()
+    rt.max_turns = max_turns
+    
+    while True:
+        
+        # 预算检查：token是否充足，是否超过 max loop 次数
+        stop_reason = rt.check_budget()
+        if stop_reason:
+            rt.log_event(status="stopped", exit_reason=stop_reason)
+            return stop_reason
+        
+        rt.turns += 1
+        
         try:
             resp = client.messages.create(
                 model=MODEL,
                 system=SYSTEM,
                 messages=messages,
                 tools=TOOLS,
-                max_tokens=8000,
+                max_tokens=8000
             )
         except Exception as e:
-            print(f"\033[31m[API Error] {e}\033[0m")
+            rt.log_event(status="api_error", exit_reason=str(e))
             return "api_error"
         
+        rt.record_usage(resp)
         messages.append({
             "role": "assistant",
-            "content": resp.content,
+            "content": resp.content
         })
         
-        tool_calls = [
-            block for block in resp.content if block.type == "tool_use"
-        ]
-        
+        tool_calls = [block for block in resp.content if block.type == "tool_use"]
         if not tool_calls:
+            rt.log_event(status="ok", exit_reason="completed")
             return "completed"
-        
-        results = []
+    
+        res = []
+        loop_stop = None
         for block in tool_calls:
-            cmd = block.input.get("command", "")
-            print(f"\033[33m[Turn {turn}] $ {cmd}\033[0m")
-            output = execute_tool(block.name, block.input)
-            print(f"\033[90m{output[:200]}\033[0m")
-            results.append({
+            print(f"\033[33m[Turn {rt.turns}] > {block.name}({block.input})\033[0m")
+            output = rt.execute_tool(block.name, block.input)
+            res.append({
                 "type": "tool_result",
                 "tool_use_id": block.id,
                 "content": output
             })
-        
+            # 检查是否 tool 是否重复调用多次
+            loop_stop = loop_stop or rt.should_stop(block.name, block.input, output)
+            
         messages.append({
             "role": "user",
-            "content": results
+            "content": res
         })
+            
+        if loop_stop:
+            rt.log_event(status="stopped", exit_reason=loop_stop)
+            return loop_stop
         
-    print(f"\033[31m[Stopped] Reached max_turns={max_turns}\033[0m")
-    
-    return "max_turns_reached"

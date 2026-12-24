@@ -1,0 +1,161 @@
+import re
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from pathlib import Path
+from typing import Any, Optional, Set
+
+from tools import execute_tool
+
+# 防止 Prompt Injection 偷 API Key
+SENSITIVE_FILES = {".env", ".env.local", "id_rsa"}
+SENSITIVE_KEY_WORDS = ("key", "token", "secret", "password", "auth")
+SECRET_VALUE_RE = re.compile(r"(Bearer\s+\S+|sk-[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|AQ\.[A-Za-z0-9._-]+)")
+
+
+def redact_args(args: dict) -> dict:
+    safe = {}
+    for k, v in args.items():
+        if any(w in k.lower() for w in SENSITIVE_KEY_WORDS):
+            safe[k] = "[REDACTED]"
+        else:
+            safe[k] = SECRET_VALUE_RE.sub("[REDACTED]", str(v))[:120]
+    return safe
+
+
+class AgentRuntime:
+    
+    IDEMPOTENT_TOOLS = {"list_files", "search_text", "read_file"}
+
+    def __init__(
+        self,
+        allowed_tools: Optional[Set[str]] = None,
+        require_approval_for: Optional[Set[str]] = None,
+    ):
+        self.request_id = uuid.uuid4().hex[:8]
+        self.max_turns = 10
+        self.max_total_tokens = 100_000
+        self.max_repeat_calls = 3
+        self.turns = 0
+        self.total_tokens = 0
+        self.recent_calls: list = []
+        
+        
+        self.allowed_tools = allowed_tools or {
+            "list_files",
+            "search_text",
+            "read_file",
+            "bash",
+        }
+        self.require_approval_for = require_approval_for or {"bash"}
+
+    def check_permission(self, name: str, args: dict) -> Optional[str]:
+        if name not in self.allowed_tools:
+            return f"Permission denied: tool '{name}' is not allowed."
+
+        raw_path = args.get("path", "")
+        if raw_path and Path(raw_path).name in SENSITIVE_FILES:
+            return f"Permission denied: access to sensitive file '{raw_path}' is blocked."
+
+        if name in self.require_approval_for:
+            print(f"\033[31m[Approval Required] {name}({args})\033[0m")
+            choice = input("Allow this action? [y/N]: ").strip().lower()
+            if choice not in ("y", "yes"):
+                return f"Permission denied by user for tool '{name}'."
+
+        return None
+
+    def record_usage(self, resp: Any) -> None:
+        usage = getattr(resp, "usage", None)
+        if usage:
+            self.total_tokens += (getattr(usage, "input_tokens", 0) or 0) + (
+                getattr(usage, "output_tokens", 0) or 0
+            )
+
+    def log_event(
+        self,
+        *,
+        tool: str = "-",
+        args: Optional[dict] = None,
+        duration_ms: int = 0,
+        status: str = "ok",
+        exit_reason: str = "",
+    ) -> None:
+        parts = [
+            f"req={self.request_id}",
+            f"turn={self.turns}",
+            f"tool={tool}",
+            f"ms={duration_ms}",
+            f"status={status}",
+            f"tokens={self.total_tokens}",
+        ]
+        if args:
+            parts.append(f"args={redact_args(args)}")
+        if exit_reason:
+            parts.append(f"exit={exit_reason}")
+        print(f"\033[90m[AUDIT] {' | '.join(parts)}\033[0m")
+
+    def execute_tool(
+        self,
+        name: str,
+        args: dict,
+        timeout_s: float = 10.0,
+        max_retries: int = 2,
+    ) -> str:
+        t0 = time.monotonic()
+        denied = self.check_permission(name, args)
+        if denied:
+            ms = int((time.monotonic() - t0) * 1000)
+            self.log_event(tool=name, args=args, duration_ms=ms, status="denied")
+            return f"Error: {denied}"
+
+        retries = max_retries if name in self.IDEMPOTENT_TOOLS else 0
+
+        for attempt in range(retries + 1):
+            pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                future = pool.submit(execute_tool, name, args)
+                output = future.result(timeout=timeout_s)
+                # 暂时性超时才退避重试，普通业务错误直接返回给模型
+                if not output.startswith("Error: Command timed out") or attempt == retries:
+                    ms = int((time.monotonic() - t0) * 1000)
+                    status = "error" if output.startswith("Error:") else "ok"
+                    self.log_event(tool=name, args=args, duration_ms=ms, status=status)
+                    return output
+            except FuturesTimeout:
+                if attempt == retries:
+                    ms = int((time.monotonic() - t0) * 1000)
+                    self.log_event(tool=name, args=args, duration_ms=ms, status="timeout")
+                    return f"Error: Tool '{name}' timed out after {timeout_s}s."
+            except Exception as e:
+                if attempt == retries:
+                    ms = int((time.monotonic() - t0) * 1000)
+                    self.log_event(tool=name, args=args, duration_ms=ms, status="error")
+                    return f"Error: Tool '{name}' failed: {e}"
+            finally:
+                # wait=False 确保超时后立刻返回，不卡在线程池退出等待（底层线程仍可能在后台运行）
+                pool.shutdown(wait=False, cancel_futures=True)
+
+            time.sleep(0.5 * (2 ** attempt))  # 指数退避：0.5s -> 1.0s
+
+        return f"Error: Tool '{name}' exhausted retries."
+    
+    
+    def check_budget(self) -> Optional[str]:
+        if self.turns >= self.max_turns:
+            return f"max_turns_reached ({self.max_turns})"
+        if self.total_tokens >= self.max_total_tokens:
+            return f"token_budget_exceeded ({self.total_tokens}/{self.max_total_tokens})"
+        return None
+    
+    def should_stop(self, name: str, args: dict, output: str) -> Optional[str]:
+        # tool name, input params, output hash as finger
+        sig = (name, tuple(sorted(args.items())), hash(output)) # 类似指纹
+        self.recent_calls.append(sig)
+        if len(self.recent_calls) >= self.max_repeat_calls:
+            tail = self.recent_calls[-self.max_repeat_calls:]
+            # set 操作会去重，如果 最后 len == 1 说明 连续 max_repeat_calls 完全重复
+            if len(set(tail)) == 1:
+                return f"loop_detected: repeated {name} {self.max_repeat_calls} times"
+        return None
+            
