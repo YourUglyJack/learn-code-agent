@@ -2,7 +2,7 @@ import os
 from openai_adapter import Anthropic
 from dotenv import load_dotenv
 
-from tools import TOOLS, run_bash
+from tools import TOOLS, execute_tool
 
 # 加载 env 环境变量
 load_dotenv(override=True)
@@ -20,7 +20,7 @@ ENV_HINT = (
 SYSTEM = (
     f"You are a coding agent working at {os.getcwd()}. "
     f"Environment: {ENV_HINT}. "
-    "Use bash tool to inspect files and solve tasks. Act, don't just explain."
+    "Prefer list_files, search_text, read_file over bash for inspecting code. Act, don't just explain."
 )
 
 def agent_loop(messages: list, max_turns: int = 10) -> str:
@@ -53,7 +53,7 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
         for block in tool_calls:
             cmd = block.input.get("command", "")
             print(f"\033[33m[Turn {turn}] $ {cmd}\033[0m")
-            output = run_bash(cmd)
+            output = execute_tool(block.name, block.input)
             print(f"\033[90m{output[:200]}\033[0m")
             results.append({
                 "type": "tool_result",
