@@ -1,0 +1,22 @@
+services:                       # 定义一组由 Compose 管理的容器服务
+  agent:                        # 服务名（运行 docker compose run --rm agent 时的名字）
+    build: .                    # 使用当前目录（.）下的 Dockerfile 构建镜像
+
+    env_file:
+      - .env                    # 启动容器时自动把本地 .env 里的环境变量注入容器（如 GEMINI_API_KEY）
+
+    volumes:
+      # 格式为 宿主机路径:容器内路径:权限
+      # .:/app:ro 表示把当前目录挂载到容器的 /app，:ro = read-only（只读）
+      # 好处：1) 本地改完 .py 立即生效不用重新 build；2) 容器里无论如何都改不了/删不掉你 Mac 的源码
+      - .:/app:ro
+
+    stdin_open: true            # 保持标准输入流打开（相当于 docker run -i），否则 Python 的 input() 没法接收键盘输入
+    tty: true                   # 分配伪终端（相当于 docker run -t），让彩色输出、退格键、REPL 提示符正常显示
+
+    # --- 下面 4 项都是安全与资源隔离护栏（防止 Agent 跑飞把 Mac 拖死）---
+    mem_limit: 512m             # 内存硬上限 512MB：如果 Agent 写出内存泄漏代码，容器直接 OOM 终止，不影响宿主机
+    cpus: "1.0"                 # CPU 硬上限 1 核：防止 Agent 跑死循环把你 Mac 的 CPU 占满卡死
+    pids_limit: 64              # 容器内最多只能同时开 64 个进程/线程：专门防 fork 炸弹和线程无限泄漏（Thread Leak）
+    security_opt:
+      - no-new-privileges:true  # 禁止容器内进程通过 su/sudo/setuid 等方式提权（即使程序有漏洞也升不了 root）
