@@ -39,7 +39,7 @@ def print_last_assistant_text(messages: list) -> None:
 
 
 def main() -> None:
-    print("Mini Agent (S01: Agent Loop)")
+    print("Mini Agent Run........")
     print("输入任务按回车执行，输入 q 或 exit 退出。\n")
 
     history = []  # 保存整个会话的多轮历史消息
