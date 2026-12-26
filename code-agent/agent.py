@@ -6,6 +6,7 @@ from tools import TOOLS
 from runtime import AgentRuntime
 from context import ContextCompactor
 from memory import MemoryManager
+from hooks import trigger_hook
 
 # 加载 env 环境变量
 load_dotenv(override=True)
@@ -27,6 +28,7 @@ ENV_HINT = (
 SYSTEM = (
     f"You are a coding agent working at {os.getcwd()}. "
     f"Environment: {ENV_HINT}. "
+    "For multi-step tasks, use todo_write to plan and track progress. "
     "Prefer list_files, search_text, read_file over bash for inspecting code. Act, don't just explain."
 )
 
@@ -41,10 +43,13 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
         if msg.get("role") == "user" and isinstance(msg.get("content"), str):
             active_request = msg["content"]
             break
+    trigger_hook("UserPromptSubmit", active_request)
     reactive_retries = 0
     # 召回：本轮开始前按索引挑选相关长期记忆，组装本次循环内稳定的 system prompt
     relevant_memories = memory_mgr.load_memories(messages)
     system = memory_mgr.build_system(SYSTEM, relevant_memories)
+    # S05 计数器：记录连续多少轮工具调用未更新 todo_write
+    rounds_since_todo = 0
 
     while True:
         # 预算检查：token是否充足，是否超过 max loop 次数
@@ -84,6 +89,10 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
         
         tool_calls = [block for block in resp.content if block.type == "tool_use"]
         if not tool_calls:
+            force = trigger_hook("Stop", messages)
+            if force:
+                messages.append({"role": "user", "content": str(force)})
+                continue
             rt.log_event(status="ok", exit_reason="completed")
             # 仅抽取本轮新增对话（若中途触发 L5 压缩导致变短则回退取末尾 2 条）
             turn_msgs = messages[turn_start:] if turn_start < len(messages) else messages[-2:]
@@ -93,17 +102,31 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
     
         res = []
         loop_stop = None
+        used_todo = False
         for block in tool_calls:
             print(f"\033[33m[Turn {rt.turns}] > {block.name}({block.input})\033[0m")
-            output = rt.execute_tool(block.name, block.input)
+            blocked = trigger_hook("PreToolUse", block)
+            if blocked is not None:
+                output = str(blocked)
+            else:
+                output = rt.execute_tool(block.name, block.input)
+                trigger_hook("PostToolUse", block, output)
+            if block.name == "todo_write":
+                used_todo = True
             res.append({
                 "type": "tool_result",
                 "tool_use_id": block.id,
-                "content": output
+                "content": output,
             })
             # 检查是否 tool 是否重复调用多次
             loop_stop = loop_stop or rt.should_stop(block.name, block.input, output)
-            
+
+        # S05 软催：连续 3 轮工具调用都没更新 todo，则注入 <reminder> 把计划拉回注意力末尾
+        rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
+        if rounds_since_todo >= 3:
+            res.append({"type": "text", "text": "<reminder>Update your todos.</reminder>"})
+            rounds_since_todo = 0
+
         messages.append({
             "role": "user",
             "content": res

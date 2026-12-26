@@ -45,9 +45,17 @@ class AgentRuntime:
             "list_files",
             "search_text",
             "read_file",
+            "write_file",
+            "edit_file",
+            "todo_write",
             "bash",
         }
-        self.require_approval_for = require_approval_for or {"bash"}
+        # 有副作用工具（写/改文件、执行命令）全部强制人工审批 [y/N]
+        self.require_approval_for = require_approval_for or {
+            "write_file",
+            "edit_file",
+            "bash",
+        }
 
     def check_permission(self, name: str, args: dict) -> Optional[str]:
         if name not in self.allowed_tools:
@@ -58,7 +66,7 @@ class AgentRuntime:
             return f"Permission denied: access to sensitive file '{raw_path}' is blocked."
 
         if name in self.require_approval_for:
-            print(f"\033[31m[Approval Required] {name}({args})\033[0m")
+            print(f"\033[31m[Approval Required] {name}({redact_args(args)})\033[0m")
             choice = input("Allow this action? [y/N]: ").strip().lower()
             if choice not in ("y", "yes"):
                 return f"Permission denied by user for tool '{name}'."

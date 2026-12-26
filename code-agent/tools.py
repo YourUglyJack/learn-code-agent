@@ -3,6 +3,7 @@ import subprocess
 
 from pathlib import Path
 from typing import Optional
+from todowrite import run_todo_write
 
 WORKDIR = Path.cwd().resolve()
 IGNORED_DIRS = {".venv", ".git", "__pycache__", "node_modules", ".idea", ".vscode"}
@@ -60,6 +61,31 @@ TOOLS = [
         },
     },
     {
+        "name": "write_file",
+        "description": "Write or overwrite a file with given UTF-8 content inside the workspace.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative file path to write (e.g. 'playground/demo.py')."},
+                "content": {"type": "string", "description": "Full text content to write."},
+            },
+            "required": ["path", "content"],
+        },
+    },
+    {
+        "name": "edit_file",
+        "description": "Replace an exact substring once in an existing file inside the workspace.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative path to the file."},
+                "old_text": {"type": "string", "description": "Exact existing text to replace."},
+                "new_text": {"type": "string", "description": "Replacement text."},
+            },
+            "required": ["path", "old_text", "new_text"],
+        },
+    },
+    {
         "name": "bash",
         "description": "Run a shell cmd in the current working directory. Prefer dedicated file tools for inspecting code.",
         "input_schema": {  # json schema
@@ -71,6 +97,28 @@ TOOLS = [
                 }
             },
             "required": ["command"],
+        },
+    },
+    {
+        "name": "todo_write",
+        "description": "Create and manage a task list for your current coding session.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string", "minLength": 1},
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                        },
+                        "required": ["content", "status"],
+                    },
+                }
+            },
+            "required": ["todos"],
         },
     },
 ]
@@ -172,11 +220,40 @@ def run_read_file(path: str, start_line: int = 1, limit: Optional[int] = 200) ->
         return f"Error: {e}"
 
 
+def run_write_file(path: str, content: str) -> str:
+    """将文本内容写入工作区内的指定文件（自动建父目录，受 safe_path 保护）。"""
+    try:
+        file_path = safe_path(path)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(content, encoding="utf-8")
+        return f"Wrote {len(content)} chars to {path}"
+    except Exception as e:
+        return f"Error: {e}"
+
+
+def run_edit_file(path: str, old_text: str, new_text: str) -> str:
+    """精确替换工作区内文件中的首次匹配文本（找不到则报错，防止静默误改）。"""
+    try:
+        file_path = safe_path(path)
+        if not file_path.exists() or not file_path.is_file():
+            return f"Error: File not found: {path}"
+        text = file_path.read_text(encoding="utf-8")
+        if old_text not in text:
+            return f"Error: old_text not found in {path}"
+        file_path.write_text(text.replace(old_text, new_text, 1), encoding="utf-8")
+        return f"Edited {path}"
+    except Exception as e:
+        return f"Error: {e}"
+
+
 TOOL_HANDLERS = {
     "list_files": run_list_files,
     "search_text": run_search_text,
     "read_file": run_read_file,
+    "write_file": run_write_file,
+    "edit_file": run_edit_file,
     "bash": run_bash,
+    "todo_write": run_todo_write,
 }
 
 
