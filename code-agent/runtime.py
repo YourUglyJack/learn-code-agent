@@ -1,3 +1,4 @@
+import json
 import re
 import time
 import uuid
@@ -157,8 +158,8 @@ class AgentRuntime:
         return None
     
     def should_stop(self, name: str, args: dict, output: str) -> Optional[str]:
-        # tool name, input params, output hash as finger
-        sig = (name, tuple(sorted(args.items())), hash(output)) # 类似指纹
+        # 用 sort_keys=True 序列化为规范 JSON 字符串，兼容嵌套 list/dict 参数，避免 set(tail) 报 unhashable
+        sig = (name, json.dumps(args, sort_keys=True, default=str), hash(output))
         self.recent_calls.append(sig)
         if len(self.recent_calls) >= self.max_repeat_calls:
             tail = self.recent_calls[-self.max_repeat_calls:]
