@@ -4,8 +4,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 # 5层压缩
-
-
 class ContextCompactor:
     
     TRIGGER_MESSAGES = 30
@@ -237,7 +235,7 @@ class ContextCompactor:
         return [msg, *messages[tail_start:]] if tail_start else [msg]
 
     def prepare(self, messages: list, active_request: str) -> list:
-        # L1 裁剪单个 tool result
+        # L1 裁剪单个 tool result, 对于 batch 选择 最大的那个 落盘
         messages = self.tool_result_budget(messages)
         
         # L2 归档中间消息

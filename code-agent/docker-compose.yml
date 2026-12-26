@@ -8,13 +8,13 @@ services:                       # 定义一组由 Compose 管理的容器服务
     volumes:
       # 格式为 宿主机路径:容器内路径:权限
       # .:/app:ro 表示把当前目录挂载到容器的 /app，:ro = read-only（只读）
-      # 好处：1) 本地改完 .py 立即生效不用重新 build；2) 容器里无论如何都改不了/删不掉你 Mac 的源码
       - .:/app:ro
+      # 状态持久化目录：保存落盘结果 /transcript 与 长期记忆（.md + MEMORY.md），重启容器不丢失
+      - ./.agent_state:/tmp/mini-agent-state
 
     stdin_open: true            # 保持标准输入流打开（相当于 docker run -i），否则 Python 的 input() 没法接收键盘输入
     tty: true                   # 分配伪终端（相当于 docker run -t），让彩色输出、退格键、REPL 提示符正常显示
 
-    # --- 下面 4 项都是安全与资源隔离护栏（防止 Agent 跑飞把 Mac 拖死）---
     mem_limit: 512m             # 内存硬上限 512MB：如果 Agent 写出内存泄漏代码，容器直接 OOM 终止，不影响宿主机
     cpus: "1.0"                 # CPU 硬上限 1 核：防止 Agent 跑死循环把你 Mac 的 CPU 占满卡死
     pids_limit: 64              # 容器内最多只能同时开 64 个进程/线程：专门防 fork 炸弹和线程无限泄漏（Thread Leak）

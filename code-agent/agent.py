@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from tools import TOOLS
 from runtime import AgentRuntime
 from context import ContextCompactor
+from memory import MemoryManager
 
 # 加载 env 环境变量
 load_dotenv(override=True)
@@ -16,6 +17,7 @@ client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 MODEL = os.environ["MODEL_ID"]
 
 compactor = ContextCompactor(client, MODEL)
+memory_mgr = MemoryManager(client, MODEL)
 MAX_REACTIVE_RETRIES = 1
 
 # 构造 System Prompt
@@ -31,6 +33,8 @@ SYSTEM = (
 def agent_loop(messages: list, max_turns: int = 10) -> str:
     rt = AgentRuntime()
     rt.max_turns = max_turns
+    # 增量游标：记录本轮对话起点，结束提取记忆时只看本轮新增消息，不重复扫描旧轮次
+    turn_start = max(0, len(messages) - 1)
 
     active_request = ""
     for msg in reversed(messages):
@@ -38,6 +42,9 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
             active_request = msg["content"]
             break
     reactive_retries = 0
+    # 召回：本轮开始前按索引挑选相关长期记忆，组装本次循环内稳定的 system prompt
+    relevant_memories = memory_mgr.load_memories(messages)
+    system = memory_mgr.build_system(SYSTEM, relevant_memories)
 
     while True:
         # 预算检查：token是否充足，是否超过 max loop 次数
@@ -53,7 +60,7 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
         try:
             resp = client.messages.create(
                 model=MODEL,
-                system=SYSTEM,
+                system=system,
                 messages=messages,
                 tools=TOOLS,
                 max_tokens=8000,
@@ -78,6 +85,10 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
         tool_calls = [block for block in resp.content if block.type == "tool_use"]
         if not tool_calls:
             rt.log_event(status="ok", exit_reason="completed")
+            # 仅抽取本轮新增对话（若中途触发 L5 压缩导致变短则回退取末尾 2 条）
+            turn_msgs = messages[turn_start:] if turn_start < len(messages) else messages[-2:]
+            if memory_mgr.extract_memories(turn_msgs):
+                memory_mgr.consolidate_memories()
             return "completed"
     
         res = []

@@ -2,6 +2,7 @@
 .env
 .env.local
 .env.*.local
+.agent_state/
 
 # Python
 __pycache__/
