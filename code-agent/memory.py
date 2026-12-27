@@ -1,11 +1,10 @@
 """
 架构四阶段：
 1. Store（存储）      : 每条记忆独立保存为 Markdown 文件（YAML frontmatter + 正文），同步维护 MEMORY.md 目录索引
-2. Recall（召回）     : 轻量 LLM 读索引挑选 Top-5（失败降级关键词匹配），按长度上限加载正文并拼入 System Prompt
+2. Recall（召回）     : 基于 Embedding 增量向量索引 + 轻量词法混合检索（Hybrid Retrieval），阈值过滤 Top-K（失败自动降级关键词匹配）
 3. Extract（提取）    : 回合结束后提取 scope=persistent 的长期知识，过滤临时限制词与重复记录
-4. Consolidate（整理）: 记录数达到阈值后由 LLM 合并去重与冲突更新，写盘前做全量快照，异常自动回滚
+4. Consolidate（整理）: 记录数达到动态水位线后由 LLM 合并去重与冲突更新，写盘前做全量快照，异常自动回滚
 """
-# TODO：记忆太多，但是不能删怎么办？ 真正突破几十条后，生产做法是 冷热分层（不删数据！）：高频活跃规范留热索引，长期没命中的冷记忆沉降到冷库/数据库里，靠 BM25 + Embedding 检索漏斗 按需召回！
 
 from difflib import SequenceMatcher
 import json
@@ -13,6 +12,8 @@ import os
 import re
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
+
+from memory_index import MemoryVectorIndex, strip_recalled_memory
 
 try:
     import yaml
@@ -109,12 +110,39 @@ def _message_text(msg: dict) -> str:
     return ""
 
 class MemoryManager:
-    def __init__(self, llm_client: Any, model: str, memory_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        llm_client: Any,
+        model: str,
+        memory_dir: Optional[Path] = None,
+        *,
+        embedding_model: Optional[str] = None,
+        vector_weight: Optional[float] = None,
+        min_recall_score: Optional[float] = None,
+        top_k: Optional[int] = None,
+    ):
         self.client = llm_client
         self.model = model
         self.memory_dir = (memory_dir or Path("/tmp/mini-agent-state/memory")).resolve()
         self.memory_index = self.memory_dir / "MEMORY.md"
         self.meta_path = self.memory_dir / ".meta.json"  # 持久化动态水位线，跨重启不丢
+        # 派生向量索引管理器（Markdown 仍是唯一事实源，索引丢失可随时全量重建）
+        self.vector_index = MemoryVectorIndex(self.memory_dir)
+        # 混合检索参数均支持环境变量配置，避免硬编码在检索逻辑里
+        self.embedding_model = embedding_model or os.getenv("EMBEDDING_MODEL_ID", "gemini-embedding-001")
+        self.vector_weight = (
+            vector_weight
+            if vector_weight is not None
+            else float(os.getenv("MEMORY_VECTOR_WEIGHT", "0.75"))
+        )
+        self.min_recall_score = (
+            min_recall_score
+            if min_recall_score is not None
+            else float(os.getenv("MEMORY_MIN_RECALL_SCORE", "0.45"))
+        )
+        self.top_k = top_k if top_k is not None else int(os.getenv("MEMORY_TOP_K", "5"))
+        # 保存最近一次检索的可观测统计，供单元测试与基准评测直接断言
+        self.last_retrieval_stats: dict = {}
 
     def _load_watermark(self) -> int:
         """读取持久化动态水位线；首次或文件损坏时回退默认起步门槛 10。"""
@@ -198,81 +226,106 @@ class MemoryManager:
         return records
     
     @staticmethod
-    def _recent_user_text(messages: list, max_turns: int = 3) -> str:
-        """ 使用 user 最近几条消息，作为 query """
+    def _recent_user_text(messages: list, max_turns: int = 1) -> str:
+        """提取最新原始用户纯文本提问，并剥离历史消息中残留的 recalled_memory 标签防回声。"""
+        # 默认只取最新 1 条原始提问（排除 tool_result 与旧 <recalled_memory> 块）
         turns = []
         for msg in reversed(messages):
             if msg.get("role") != "user":
                 continue
-            text = _message_text(msg).strip() # tool_result 没有 text 所以 是 ""
-            if text:
-                turns.append(text)
+            raw_text = _message_text(msg).strip()
+            clean_text = strip_recalled_memory(raw_text)
+            if clean_text:
+                turns.append(clean_text)
             if len(turns) == max_turns:
                 break
-            
         return "\n".join(reversed(turns))[:4000]
-    
+
     @staticmethod
     def keyword_memory_selection(records: List[dict], query: str, max_items: int) -> List[str]:
-        """ 记忆挑选 fallback, 关健词匹配 """
-        # 英文 数字 >=3 , 中文 >= 2
-        # "Go 写一个 Python3_api 规范！"
-        # {"写一个", "python3_api", "规范"}
-        # 对 query 进行 切词
-        words = set(re.findall(r"[a-z0-9_]{3,}|[\u4e00-\u9fff]{2,}", query.lower()))
-        ranked = []
-        for rec in records:
-            catalog_text = f"{rec['name']} {rec['description']}".lower()
-            # query 切出的词 是否 和 记忆 name-desp 有交集
-            score = sum(w in catalog_text for w in words)
-            if score:
-                ranked.append((score, rec["filename"]))
-        ranked.sort(key=lambda item: (-item[0], item[1]))  # 分数高优先，同分按文件名稳定排序
-        return [fname for _, fname in ranked[:max_items]]
+        """兼容保留的关键词兜底选择接口（供单测与降级路径复用）。"""
+        # 例: query="python style" -> 按词法得分返回匹配文件名列表
+        matches, _ = MemoryVectorIndex(Path(".")).search_keyword_fallback(
+            query, records, top_k=max_items
+        )
+        return [item["filename"] for item in matches]
 
-    def select_relevant_memories(self, messages: list, max_items: int = 5) -> List[str]:
-        """轻量调用 LLM 读目录索引挑选最相关记忆文件名，异常时降级关键词匹配。"""
-        # 例: catalog="0: coding-style - Prefer typed Python" -> LLM 返回 "[0]" -> 返回 ["coding-style.md"]
+    def _provider_id(self) -> str:
+        """获取不含敏感凭据的 Embedding Provider 标识，用于跨 Provider 索引失效校验。"""
+        return str(getattr(self.client, "provider_name", "configured-provider"))
+
+    @staticmethod
+    def _log_retrieval_stats(stats: dict) -> None:
+        """打印精简结构化检索观测日志（严禁输出记忆正文、原始向量与 API Key）。"""
+        mode = stats.get("retrieval_mode", "unknown")
+        print(
+            f"\033[90m[Memory] mode={mode} | memories={stats.get('memory_count', 0)} "
+            f"| index_hits={stats.get('index_cache_hits', 0)} "
+            f"| embeddings_generated={stats.get('embeddings_generated', 0)} "
+            f"| recalled={stats.get('recalled_count', 0)} "
+            f"| embedding_ms={stats.get('embedding_latency_ms', 0)} "
+            f"| search_ms={stats.get('search_latency_ms', 0)}\033[0m"
+        )
+        for item in stats.get("matches", []):
+            print(
+                f"\033[90m[Memory]   {item['filename']} "
+                f"vec={item['vec_score']:.2f} kw={item['kw_score']:.2f} "
+                f"score={item['hybrid_score']:.3f}\033[0m"
+            )
+
+    def select_relevant_memories(
+        self,
+        messages: list,
+        query: Optional[str] = None,
+        max_items: Optional[int] = None,
+    ) -> List[str]:
+        """基于持久化增量向量索引执行混合检索与阈值过滤，Embedding 异常时自动降级关键词检索。"""
+        # 例1（命中）: query="用 python 写二分查找" -> ["python_coding_style.md"]
+        # 例2（无关）: query="晚上好" -> 低于 min_recall_score -> []
+        # 例3（降级）: Embedding API 超时/报错 -> 自动切 keyword_fallback，不阻塞主循环
         records = self.list_memory_files()
-        query = self._recent_user_text(messages)
-        if not records or not query:
+        raw_query = query if query is not None else self._recent_user_text(messages, max_turns=1)
+        clean_query = strip_recalled_memory(raw_query)
+        limit = max_items if max_items is not None else self.top_k
+
+        if not records or not clean_query or limit <= 0:
+            self.last_retrieval_stats = {
+                "retrieval_mode": "skipped",
+                "memory_count": len(records),
+                "index_cache_hits": 0,
+                "embeddings_generated": 0,
+                "embedding_latency_ms": 0,
+                "search_latency_ms": 0,
+                "retrieval_latency_ms": 0,
+                "recalled_count": 0,
+                "matches": [],
+            }
             return []
 
-        catalog = "\n".join(
-            f"{idx}: {' '.join(r['name'].split())} - {' '.join(r['description'].split())}"
-            for idx, r in enumerate(records)
-        )
-        prompt = (
-            "Select memory records that should apply when fulfilling the current user request. "
-            "Always include relevant user coding preferences, style/commenting rules, and project "
-            "conventions whenever the request involves writing or modifying code in that language or project, "
-            "even if the user did not explicitly mention style rules. "
-            "Return only a JSON array of catalog indices, such as [0, 2]. Return [] if none apply.\n\n"
-            f"Current request:\n{query}\n\nMemory catalog:\n{catalog[:12000]}"
-        )
         try:
-            resp = self.client.messages.create(
-                model=self.model, messages=[{"role": "user", "content": prompt}], max_tokens=1000
+            embed_fn = lambda texts: self.client.embed(texts, model=self.embedding_model)
+            matches, stats = self.vector_index.search_hybrid(
+                clean_query,
+                records,
+                embed_fn,
+                provider=self._provider_id(),
+                model=self.embedding_model,
+                vector_weight=self.vector_weight,
+                min_score=self.min_recall_score,
+                top_k=limit,
             )
-            # raw_text 是 LLM 这次回复出来的原始纯文本字符串（如 "[0]"、"[]" 或被截断时的 ""）
-            raw_text = _message_text({"content": resp.content})
-            indices = _try_extract_json_array(raw_text)
-            if indices is None:
-                # 仅在截断为空串或输出乱码解析不出数组时才降级关键词匹配，不覆盖模型合法的 [] 判断
-                print(f"\033[33m[Memory recall fallback: invalid/empty LLM output={raw_text!r}]\033[0m")
-                return self.keyword_memory_selection(records, query, max_items)
+        except Exception as err:
+            # Embedding 是辅助增强能力：超时/限流/维度异常/写盘失败时一律优雅降级，绝不影响主任务
+            print(f"\033[33m[Memory] embedding unavailable ({err}), falling back to keyword retrieval\033[0m")
+            matches, stats = self.vector_index.search_keyword_fallback(
+                clean_query,
+                records,
+                top_k=limit,
+            )
 
-            selected = []
-            for idx in indices:
-                if isinstance(idx, int) and 0 <= idx < len(records):
-                    fname = records[idx]["filename"]
-                    if fname not in selected:
-                        selected.append(fname)
-                    if len(selected) == max_items:
-                        break
-            return selected
-        except Exception:
-            return self.keyword_memory_selection(records, query, max_items)
+        self.last_retrieval_stats = stats
+        self._log_retrieval_stats(stats)
+        return [item["filename"] for item in matches]
     
     @staticmethod
     def _normalized_text(value: str) -> str:
@@ -317,21 +370,22 @@ class MemoryManager:
             return None
         return path.read_text(encoding="utf-8") if path.is_file() else None
     
-    def load_memories(self, messages: list) -> str:
+    def load_memories(self, messages: list, query: Optional[str] = None) -> str:
+        """按当前原始提问检索最相关记忆，并在 RECALL_CHAR_LIMIT 字符预算内打包为 JSON。"""
         loaded = []
         remaining = RECALL_CHAR_LIMIT
-        
-        for fname in self.select_relevant_memories(messages):
+
+        for fname in self.select_relevant_memories(messages, query=query):
             content = self.read_memory_file(fname)
             if not content or remaining <= 0:
                 continue
             snippet = content[:remaining]
             loaded.append({"source": fname, "content": snippet})
             remaining -= len(snippet)
-        
+
         if loaded:
             print(f"\033[32m[Memory: recalled {len(loaded)} records]\033[0m")
-            
+
         return json.dumps(loaded, ensure_ascii=False, indent=2) if loaded else ""
     
     def build_system(self, base_system: str, relevant_memories: str="") -> str:

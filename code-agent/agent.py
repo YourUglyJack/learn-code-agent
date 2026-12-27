@@ -86,8 +86,8 @@ def agent_loop(messages: list, max_turns: int = 25) -> str:
             break
     trigger_hook("UserPromptSubmit", active_request)
     reactive_retries = 0
-    # 召回：只注入当前这一条 user 消息末尾，绝不改写静态 SYSTEM，保护 Prompt Cache 稳定前缀
-    relevant_memories = memory_mgr.load_memories(messages)
+    # 召回：显式传入未注入记忆的原始 active_request（彻底切断回声污染），并注入当前 user 消息保静态 SYSTEM 缓存
+    relevant_memories = memory_mgr.load_memories(messages, query=active_request)
     if relevant_memories and messages and messages[-1].get("role") == "user":
         messages[-1]["content"] = (
             f"<recalled_memory>\n{relevant_memories}\n</recalled_memory>\n\n"

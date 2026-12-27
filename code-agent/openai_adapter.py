@@ -1,15 +1,15 @@
 """
 openai_adapter.py - OpenAI 兼容协议 -> Anthropic SDK 薄适配层
 
-作用：
-让你的 agent.py / tools.py 可以 100% 沿用 learn-claude-code 的 Anthropic 写法，
-底层自动走 OpenAI Chat Completions 协议（同时兼容 OpenAI 和 Google Gemini API）。
 """
 
 import json
+import math
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, List, Optional
+from urllib.parse import urlparse
 
 from openai import OpenAI
 
@@ -215,7 +215,7 @@ class _MessagesResource:
 
 
 class Anthropic:
-    """对外保持与 anthropic.Anthropic 相同的构造和调用方式。"""
+    """对外保持与 anthropic.Anthropic 相同的构造和调用方式，同时提供统一 Embedding 能力。"""
 
     def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None):
         resolved_key = (
@@ -231,4 +231,76 @@ class Anthropic:
             or None
         )
         self._client = OpenAI(api_key=resolved_key, base_url=resolved_url)
+        # 记录不含密钥的 provider 标识（用于向量索引跨 Provider 失效检测，绝不落盘 API Key）
+        parsed_host = urlparse(resolved_url).netloc if resolved_url else "api.openai.com"
+        self.provider_name = parsed_host or "openai-compat"
         self.messages = _MessagesResource(self._client)
+
+    def embed(
+        self,
+        texts: List[str],
+        model: Optional[str] = None,
+        timeout_s: Optional[float] = None,
+        max_retries: int = 1,
+    ) -> List[List[float]]:
+        """批量生成文本语义向量，内置超时控制、有限重试及维度/有限值校验。"""
+        # 例: client.embed(["hello", "world"]) -> [[0.012, -0.043, ...], [0.008, 0.031, ...]]
+        if not texts:
+            return []
+
+        embed_model = model or os.getenv("EMBEDDING_MODEL_ID", "gemini-embedding-001")
+        effective_timeout = (
+            timeout_s
+            if timeout_s is not None
+            else float(os.getenv("EMBEDDING_TIMEOUT_S", "5"))
+        )
+
+        last_err: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            try:
+                resp = self._client.embeddings.create(
+                    model=embed_model,
+                    input=texts,
+                    timeout=effective_timeout,
+                )
+                # 若服务端返回完整整数 index 则按 index 排序；Gemini 兼容接口可能返回 index=None，此时保留原始顺序
+                if all(isinstance(getattr(item, "index", None), int) for item in resp.data):
+                    items = sorted(resp.data, key=lambda item: item.index)
+                else:
+                    items = list(resp.data)
+                if len(items) != len(texts):
+                    raise ValueError(
+                        f"Embedding count mismatch: expected {len(texts)}, got {len(items)}"
+                    )
+
+                vectors: List[List[float]] = []
+                expected_dim: Optional[int] = None
+                for item in items:
+                    raw_vec = list(item.embedding)
+                    if not raw_vec:
+                        raise ValueError("Embedding provider returned an empty vector")
+                    if expected_dim is None:
+                        expected_dim = len(raw_vec)
+                    elif len(raw_vec) != expected_dim:
+                        raise ValueError(
+                            f"Inconsistent embedding dimension: {len(raw_vec)} != {expected_dim}"
+                        )
+                    vec: List[float] = []
+                    for val in raw_vec:
+                        fval = float(val)
+                        # 拒绝 NaN / Inf，防止污染磁盘索引或引发后续相似度计算异常
+                        if not math.isfinite(fval):
+                            raise ValueError("Embedding vector contains non-finite value")
+                        vec.append(fval)
+                    vectors.append(vec)
+                return vectors
+            except ValueError:
+                # 响应格式/维度/数值校验失败属于确定性错误，直接抛给上层降级，不盲目重试
+                raise
+            except Exception as exc:
+                last_err = exc
+                if attempt < max_retries:
+                    time.sleep(0.3 * (attempt + 1))
+
+        assert last_err is not None
+        raise last_err
