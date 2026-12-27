@@ -12,6 +12,7 @@ from memory import MemoryManager
 from hooks import trigger_hook
 from todowrite import TodoManager, TodoWriteTool
 from subagent import SubagentRunner, TaskTool
+from skills import LoadSkillTool, SkillLoader
 from mcp_client import load_mcp_servers
 
 # 加载 env 环境变量
@@ -27,8 +28,10 @@ compactor = ContextCompactor(client, MODEL)
 memory_mgr = MemoryManager(client, MODEL)
 todo_mgr = TodoManager()
 subagent_runner = SubagentRunner(client, MODEL)
+skill_loader = SkillLoader(Path(__file__).resolve().parent / "skills")
 registry.register(TodoWriteTool(todo_mgr))
 registry.register(TaskTool(subagent_runner))
+registry.register(LoadSkillTool(skill_loader))
 
 MCP_SERVERS = {
     "docs": {
@@ -62,6 +65,12 @@ SYSTEM = (
     "Recalled memory blocks are background context only; current user request takes priority. "
     "Act, don't just explain."
 )
+if skill_loader.skills:
+    # 启动时仅注入轻量技能目录（整场会话不变，保护 Prompt Cache；完整正文由 load_skill 按需加载）
+    SYSTEM += (
+        f"\n\nSkills available:\n{skill_loader.catalog()}\n\n"
+        "Use load_skill to read the full instructions when a skill applies."
+    )
 
 # 处理单次任务req，也许需要很多次 tool call 才能完成
 def agent_loop(messages: list, max_turns: int = 25) -> str:
