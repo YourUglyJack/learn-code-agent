@@ -1,5 +1,7 @@
 import ast
 import json
+from typing import Optional
+from tools import BaseTool
 
 
 class TodoManager:
@@ -67,15 +69,42 @@ class TodoManager:
         return "\n".join(lines)
     
     
-TODO = TodoManager()
+class TodoWriteTool(BaseTool):
+    """暴露给 Agent 的待办清单管理工具。"""
 
-def run_todo_write(todos) -> str:
-    """todo_write 工具执行入口：校验更新清单，捕获 ValueError 转成可读错误喂回模型。"""
-    # 例（参数合法）-> 打印黄色任务面板并返回渲染文本
-    # 例（同时两个 in_progress）-> 返回 "Error: Only one todo can be in_progress at a time"（不炸循环）
-    try:
-        output = TODO.update(todos)
-    except ValueError as e:
-        return f"Error: {e}"
-    print(f"\n\033[33m## Current Tasks\033[0m\n{output}")
-    return output
+    name = "todo_write"
+    description = "Create and manage a task list for your current coding session."
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "todos": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string", "minLength": 1},
+                        "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                    },
+                    "required": ["content", "status"],
+                },
+            }
+        },
+        "required": ["todos"],
+    }
+    read_only = True
+    idempotent = False
+
+    def __init__(self, manager: Optional[TodoManager] = None):
+        self._manager = manager or TodoManager()
+
+    def run(self, todos) -> str:
+        """校验并更新任务清单，捕获 ValueError 转成可读错误喂回模型。"""
+        # 例（合法）-> 打印黄色任务面板并返回渲染文本
+        # 例（同时两个 in_progress）-> 返回 "Error: Only one todo can be in_progress at a time"
+        try:
+            output = self._manager.update(todos)
+        except ValueError as e:
+            return f"Error: {e}"
+        print(f"\n\033[33m## Current Tasks\033[0m\n{output}")
+        return output

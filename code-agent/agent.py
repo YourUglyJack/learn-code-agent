@@ -3,12 +3,13 @@ import time
 from openai_adapter import Anthropic
 from dotenv import load_dotenv
 
-from tools import TOOLS, ToolPolicy, register_tool
+from tools import registry
 from runtime import AgentRuntime
 from context import ContextCompactor
 from memory import MemoryManager
 from hooks import trigger_hook
-from subagent import SubagentRunner, TASK_TOOL
+from todowrite import TodoManager, TodoWriteTool
+from subagent import SubagentRunner, TaskTool
 
 # 加载 env 环境变量
 load_dotenv(override=True)
@@ -21,12 +22,10 @@ MODEL = os.environ["MODEL_ID"]
 
 compactor = ContextCompactor(client, MODEL)
 memory_mgr = MemoryManager(client, MODEL)
+todo_mgr = TodoManager()
 subagent_runner = SubagentRunner(client, MODEL)
-register_tool(
-    TASK_TOOL,
-    subagent_runner.run,
-    ToolPolicy(read_only=True, idempotent=False, timeout_s=120.0),
-)
+registry.register(TodoWriteTool(todo_mgr))
+registry.register(TaskTool(subagent_runner))
 MAX_REACTIVE_RETRIES = 1
 
 # 构造 System Prompt
@@ -84,7 +83,7 @@ def agent_loop(messages: list, max_turns: int = 25) -> str:
                 model=MODEL,
                 system=SYSTEM,
                 messages=messages,
-                tools=TOOLS,
+                tools=registry.schemas(),
                 max_tokens=8000,
             )
             llm_ms = int((time.monotonic() - t_llm) * 1000)

@@ -3,7 +3,7 @@ from typing import Any, List, Optional, Tuple
 
 from hooks import trigger_hook
 from runtime import AgentRuntime
-from tools import TOOLS
+from tools import BaseTool, registry
 
 # 子 Agent 默认只开放只读工具，防止 subagent无限递归
 READONLY_TOOL_NAMES = {"list_files", "search_text", "read_file"}
@@ -15,14 +15,15 @@ SUB_SYSTEM = (
     "Return a concise, factual final answer with exact file paths and key findings."
 )
 
-# 暴露给父 Agent 的 tool schema
-TASK_TOOL = {
-    "name": "task",
-    "description": (
+class TaskTool(BaseTool):
+    """暴露给父 Agent 的委派工具实例（封装 SubagentRunner 与独立超时策略）。"""
+
+    name = "task"
+    description = (
         "Delegate a self-contained exploration or code-analysis subtask to a read-only "
         "subagent with a fresh message list, and return only its concise final summary."
-    ),
-    "input_schema": {
+    )
+    input_schema = {
         "type": "object",
         "properties": {
             "prompt": {
@@ -32,8 +33,17 @@ TASK_TOOL = {
             }
         },
         "required": ["prompt"],
-    },
-}
+    }
+    read_only = True
+    idempotent = False
+    timeout_s = 120.0
+
+    def __init__(self, runner: "SubagentRunner"):
+        self._runner = runner
+
+    def run(self, prompt: str) -> str:
+        """启动一次只读子 Agent 并返回其最终摘要。"""
+        return self._runner.run(prompt)
 
 def extract_text(content: Any) -> str:
     """从 Anthropic 响应的 content 块列表中拼接出纯文本内容。"""
@@ -65,7 +75,8 @@ class SubagentRunner:
         self.max_turns = max_turns
         self.max_tokens = max_tokens
         
-        self.sub_tools = [t for t in TOOLS if t["name"] in READONLY_TOOL_NAMES]
+        # 仅向注册中心导出只读子集 schema（天然不含 task，结构上防嵌套委派）
+        self.sub_tools = registry.schemas(allowed=READONLY_TOOL_NAMES)
         
         self.total_runs = 0
         self.total_tokens = 0

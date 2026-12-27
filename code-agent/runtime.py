@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from pathlib import Path
 from typing import Any, Optional, Set
 
-from tools import TOOL_HANDLERS, execute_tool, get_tool_policy
+from tools import ToolRegistry, registry as default_registry
 
 # 防止 Prompt Injection 偷 API Key
 SENSITIVE_FILES = {".env", ".env.local", "id_rsa"}
@@ -30,6 +30,7 @@ class AgentRuntime:
         self,
         allowed_tools: Optional[Set[str]] = None,
         require_approval_for: Optional[Set[str]] = None,
+        tool_registry: Optional[ToolRegistry] = None,
     ):
         self.request_id = uuid.uuid4().hex[:8]
         self.max_turns = 10
@@ -44,16 +45,21 @@ class AgentRuntime:
         self.last_cached_tokens = 0
         self.recent_calls: list = []
 
-        # 未显式指定白名单时，动态同步已注册工具集合；子 Agent 通过传入子集缩权
+        self.registry = tool_registry or default_registry
+        # 未显式指定白名单时，动态同步注册中心全部工具；子 Agent 传入只读子集缩权
         self.allowed_tools = (
-            set(allowed_tools) if allowed_tools is not None else set(TOOL_HANDLERS.keys())
+            set(allowed_tools) if allowed_tools is not None else self.registry.names()
         )
-        # 未显式覆写审批集合时，按 ToolPolicy.read_only 做 Fail-Closed 判断（非只读一律审批）
+        # 未显式覆写审批集合时，按 tool.read_only 做 Fail-Closed 判断（非只读一律审批）
         self.require_approval_for = (
             set(require_approval_for) if require_approval_for is not None else None
         )
 
     def check_permission(self, name: str, args: dict) -> Optional[str]:
+        tool = self.registry.get(name)
+        if tool is None:
+            return f"Unknown tool '{name}'."
+
         if name not in self.allowed_tools:
             return f"Permission denied: tool '{name}' is not allowed."
 
@@ -61,10 +67,15 @@ class AgentRuntime:
         if raw_path and Path(raw_path).name in SENSITIVE_FILES:
             return f"Permission denied: access to sensitive file '{raw_path}' is blocked."
 
+        # 工具自带专属安检（如 BashTool 的高危命令拦截）
+        tool_denied = tool.check_permission(args)
+        if tool_denied:
+            return tool_denied
+
         needs_approval = (
             name in self.require_approval_for
             if self.require_approval_for is not None
-            else not get_tool_policy(name).read_only
+            else not tool.read_only
         )
         if needs_approval:
             print(f"\033[31m[Approval Required] {name}({redact_args(args)})\033[0m")
@@ -128,23 +139,29 @@ class AgentRuntime:
         max_retries: int = 2,
     ) -> str:
         t0 = time.monotonic()
-        # 检查工具权限
+        # 1. 先判工具是否存在
+        tool = self.registry.get(name)
+        if tool is None:
+            ms = int((time.monotonic() - t0) * 1000)
+            self.log_event(tool=name, args=args, duration_ms=ms, status="error")
+            return f"Error: Unknown tool '{name}'."
+
+        # 2. 工具存在后再做权限检查（403）
         denied = self.check_permission(name, args)
         if denied:
             ms = int((time.monotonic() - t0) * 1000)
             self.log_event(tool=name, args=args, duration_ms=ms, status="denied")
             return f"Error: {denied}"
 
-        # 从 ToolPolicy 读取该工具的超时与幂等策略（不再在 runtime 里硬编码工具名）
-        policy = get_tool_policy(name)
-        effective_timeout = timeout_s if timeout_s is not None else policy.timeout_s
-        retries = max_retries if policy.idempotent else 0
+        # 直接从 BaseTool 实例读取超时与幂等属性
+        effective_timeout = timeout_s if timeout_s is not None else tool.timeout_s
+        retries = max_retries if tool.idempotent else 0
 
         for attempt in range(retries + 1):
             # 借助 thread pool 实现 超时
             pool = ThreadPoolExecutor(max_workers=1)
             try:
-                future = pool.submit(execute_tool, name, args)
+                future = pool.submit(self.registry.execute, name, args)
                 # 同步等待
                 output = future.result(timeout=effective_timeout)
                 # 暂时性超时才退避重试，普通业务错误直接返回给模型
