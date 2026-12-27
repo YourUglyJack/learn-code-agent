@@ -14,6 +14,7 @@ Mini-Agent 是一个从底层 Agent Loop 逐步构建的命令行 Code Agent。�
 - **长任务上下文管理：** 通过五级压缩 Pipeline、工具结果落盘及历史摘要控制上下文增长。
 - **跨会话记忆：** 提取并持久化用户偏好、项目规范、工作反馈等长期信息，后续任务按需召回。
 - **子任务委托：** 将代码探索等独立的只读子任务交给 Subagent，避免中间工具输出占用主 Agent 上下文。
+- **能力扩展：** 按需加载本地 Skills，通过 MCP 发现并调用外部工具。
 - **受控执行与可观测性：** 通过预算、超时、重试、重复调用检测、Hooks 和运行指标管理执行过程；提供 Docker 运行配置。
 
 ## 2. Architecture
@@ -102,6 +103,8 @@ flowchart TD
 | `bash` | Shell 命令执行 |
 | `todo_write` | 更新结构化任务清单 |
 | `task` | 委托只读子任务 |
+| `load_skill` | 按名称加载完整技能说明 |
+| `mcp__<server>__<tool>` | 调用已注册的 MCP 工具 |
 
 ### 3.2 Context Engineering — Five-stage Compaction
 
@@ -153,14 +156,18 @@ flowchart TD
 
 ### 3.4 Persistent Memory — Cross-session Knowledge Management
 
-位置：[memory.py](code-agent/memory.py)、[agent.py](code-agent/agent.py)
+位置：[memory.py](code-agent/memory.py)、[memory_index.py](code-agent/memory_index.py)、[agent.py](code-agent/agent.py)
 
 长期记忆和 Conversation History 分离，以独立文件存储跨会话有效的信息。
 
 ```mermaid
 flowchart LR
-    REQ["New User Request"] --> RECALL["LLM Selection / Keyword Fallback"]
-    STORE[("Memory Files + Catalog")] --> RECALL
+    REQ["Original User Request"] --> RECALL["Embedding + Keyword Retrieval"]
+    STORE[("Markdown Memory Files + Catalog")] --> RECALL
+    REQ --> SYNC["Incremental Vector Index Sync"]
+    STORE --> SYNC
+    SYNC --> INDEX[(".embeddings.json")]
+    INDEX --> RECALL
     RECALL --> CONTEXT["Inject Selected Records"]
     CONTEXT --> LOOP["Agent Loop"]
     LOOP --> EXTRACT["Task-end Extraction"]
@@ -176,13 +183,15 @@ flowchart LR
 | 阶段 | 实现 |
 | --- | --- |
 | **Storage** | Markdown 文件 + YAML 风格元数据（name、description、type），每条记忆独立存储；维护 `MEMORY.md` 索引。类型包括 user、feedback、project、reference。 |
-| **Retrieval** | 根据最近三条用户文本与记忆目录进行 LLM 相关性筛选，选择至多五条；失败时使用关键词匹配兜底，并限制正文加载预算。 |
+| **Retrieval** | 用当前任务的原始用户请求生成查询向量，按余弦相似度与关键词分数加权排序。默认向量权重 `0.75`，分数阈值 `0.45`，最多召回 5 条。Embedding 或索引异常时回退到关键词检索，阈值为 `0.30`。 |
 | **Extraction** | 主 Agent 正常结束后，从本次任务的近期文本尝试提取 JSON 记忆候选；校验字段与类型、过滤临时任务信息，结合精确匹配与正文字符相似度判重。 |
 | **Consolidation** | 达到动态水位线后由 LLM 尝试语义去重、合并同类信息及处理过时事实；校验输出非空与 slug 唯一性，文件替换失败时尝试从内存快照恢复，并重建索引。 |
 
 **Adaptive Watermark：** 初始归并阈值为 10；成功归并后，更新下一次阈值为 `max(10, N + 5)`，其中 N 为归并后的记忆数量。阈值通过 `.meta.json` 原子替换持久化。该策略为有效记忆增长保留缓冲空间，缓解固定阈值导致的高频归并。
 
-当前使用文件式存储、目录扫描和有界召回，不依赖向量数据库。归并并不是数据库事务；输入截断、同名事实更新及崩溃一致性仍有改进空间。
+Markdown 是记忆原文，`.embeddings.json` 是可重建的本地向量索引。检索时通过内容指纹复用未变更的向量，只对新增或修改的记忆批量生成向量。索引损坏，或索引版本、服务、模型、向量维度发生变化时，会重建索引。召回内容共用 20,000 字符加载预算。
+
+归并并不是数据库事务；输入截断、同名事实更新及崩溃一致性仍有改进空间。
 
 ### 3.5 Runtime Reliability & Security
 
@@ -238,6 +247,11 @@ LLM 将计划外部化为结构化列表，由 TodoManager 在内存中维护。
 - **Provider Adapter：** 将内部 Anthropic 风格的消息、工具 Schema 与 Tool Result 转换为 OpenAI Chat Completions 兼容协议，并将响应还原为统一的内容块和 Usage 结构，支持 OpenAI 兼容服务及 Gemini 兼容端点。
 - **Lifecycle Hooks：** 暴露 UserPromptSubmit、PreToolUse、PostToolUse 和 Stop 扩展点，分离附加日志、输出告警与可扩展的阻断 / 继续逻辑。当前权限核心判断由 AgentRuntime 执行，PreToolUse 的文件日志回调默认未启用。
 
+### 3.9 Skills & MCP
+
+- **Skills：** 启动时扫描 `code-agent/skills/*/SKILL.md`，将名称和简介加入 System Prompt。模型在需要时调用 `load_skill` 读取完整说明。内置 `code-review` 和 `bug-triage` 两个技能。实现见 [skills.py](code-agent/skills.py)。
+- **MCP：** 在 `agent.py` 的 `MCP_SERVERS` 中配置服务。客户端支持本地 stdio 和 Streamable HTTP，启动时发现工具并注册到 `ToolRegistry`。默认启用本地 `docs` 演示服务，提供 Python 文件统计和关键词搜索。工具的只读属性由宿主配置或白名单判定，其余调用需经用户确认。实现见 [mcp_client.py](code-agent/mcp_client.py)。
+
 ## 4. Quick Start
 
 推荐首先在 Docker 中运行，以降低 Code Agent 直接操作宿主机的风险。
@@ -250,6 +264,8 @@ mkdir -p playground .agent_state
 ```
 
 编辑本地 `.env`，选择实际可用的 OpenAI 兼容 API 或 Gemini 兼容 API，填入相应的 API Key、`OPENAI_BASE_URL` 和 `MODEL_ID`（参考 [配置模板](code-agent/.env.example)）。不要提交真实密钥。
+
+使用混合记忆检索时，`EMBEDDING_MODEL_ID` 需与当前端点支持的向量模型匹配。可通过 `MEMORY_VECTOR_WEIGHT`、`MEMORY_MIN_RECALL_SCORE` 和 `MEMORY_TOP_K` 调整向量权重、分数阈值和召回上限。
 
 ```bash
 docker compose run --rm --build agent
@@ -285,10 +301,14 @@ learn-code-agent/
 │   ├── runtime.py          # 权限、预算、超时、重试、循环检测
 │   ├── context.py          # 五级上下文压缩
 │   ├── memory.py           # 持久化记忆与动态水位线归并
+│   ├── memory_index.py     # 增量向量索引与混合检索
 │   ├── subagent.py         # 只读 Subagent 与 TaskTool
 │   ├── todowrite.py        # 任务计划与状态管理
 │   ├── hooks.py            # 生命周期扩展与日志
 │   ├── openai_adapter.py   # LLM 协议适配及缓存统计
+│   ├── skills.py           # 技能发现与按需加载
+│   ├── skills/             # 内置技能说明
+│   ├── mcp_client.py       # MCP 客户端与本地演示
 │   ├── Dockerfile
 │   ├── docker-compose.yml
 │   ├── requirements.txt
@@ -305,7 +325,7 @@ learn-code-agent/
 - [ ] 记忆系统：在线更新、冲突处理、避免截断后全量替换导致数据丢失，增强持久化一致性。
 - [ ] 子 Agent：共享预算、取消传播、结构化结果、并发委托与 Git Worktree 隔离。
 - [ ] 任务系统：持久化状态、任务完成验证与断点恢复。
-- [ ] 扩展能力：Skill 按需加载、MCP 外部工具接入、进一步的 Provider 抽象与自动化回归评估。
+- [ ] 扩展能力：进一步的 Provider 抽象与自动化回归评估。
 
 ## Acknowledgements
 
