@@ -1,12 +1,13 @@
+from dataclasses import dataclass
 import os
 import subprocess
 
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Dict, Optional
 from todowrite import run_todo_write
 
 WORKDIR = Path.cwd().resolve()
-IGNORED_DIRS = {".venv", ".git", "__pycache__", "node_modules", ".idea", ".vscode"}
+IGNORED_DIRS = {".venv", ".git", "__pycache__", "node_modules", ".idea", ".vscode", ".agent_state"}
 
 def safe_path(p: str) -> Path:
     # 防止 软连接 逃出工作区
@@ -248,6 +249,14 @@ def run_edit_file(path: str, old_text: str, new_text: str) -> str:
         return f"Error: {e}"
 
 
+@dataclass(frozen=True)
+class ToolPolicy:
+    """单个工具的运行时策略元数据（权限审批、幂等重试与超时上限）。"""
+    read_only: bool = False   # False = 默认需人工审批（Fail-Closed，安全兜底）
+    idempotent: bool = False  # True = 超时允许指数退避重试
+    timeout_s: float = 10.0   # 单次调用超时上限（秒）
+
+
 TOOL_HANDLERS = {
     "list_files": run_list_files,
     "search_text": run_search_text,
@@ -257,6 +266,35 @@ TOOL_HANDLERS = {
     "bash": run_bash,
     "todo_write": run_todo_write,
 }
+
+# 内置工具策略表：策略跟着工具定义走，AgentRuntime 不再硬编码工具名
+TOOL_POLICIES: Dict[str, ToolPolicy] = {
+    "list_files": ToolPolicy(read_only=True, idempotent=True, timeout_s=10.0),
+    "search_text": ToolPolicy(read_only=True, idempotent=True, timeout_s=10.0),
+    "read_file": ToolPolicy(read_only=True, idempotent=True, timeout_s=10.0),
+    "todo_write": ToolPolicy(read_only=True, idempotent=False, timeout_s=10.0),
+    "write_file": ToolPolicy(read_only=False, idempotent=False, timeout_s=10.0),
+    "edit_file": ToolPolicy(read_only=False, idempotent=False, timeout_s=10.0),
+    "bash": ToolPolicy(read_only=False, idempotent=False, timeout_s=10.0),
+}
+
+
+def register_tool(
+    schema: dict,
+    handler: Callable,
+    policy: Optional[ToolPolicy] = None,
+) -> None:
+    """统一注册工具 schema、执行函数与运行时策略（后续 MCP 外部工具也复用此入口）。"""
+    name = schema["name"]
+    TOOLS[:] = [t for t in TOOLS if t.get("name") != name]
+    TOOLS.append(schema)
+    TOOL_HANDLERS[name] = handler
+    TOOL_POLICIES[name] = policy or ToolPolicy()
+
+
+def get_tool_policy(name: str) -> ToolPolicy:
+    """查询工具策略；未登记的工具按 Fail-Closed 默认策略处理（需人工审批、不重试）。"""
+    return TOOL_POLICIES.get(name, ToolPolicy())
 
 
 def execute_tool(name: str, tool_input: dict) -> str:

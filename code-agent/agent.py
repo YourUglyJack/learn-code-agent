@@ -3,11 +3,12 @@ import time
 from openai_adapter import Anthropic
 from dotenv import load_dotenv
 
-from tools import TOOLS
+from tools import TOOLS, ToolPolicy, register_tool
 from runtime import AgentRuntime
 from context import ContextCompactor
 from memory import MemoryManager
 from hooks import trigger_hook
+from subagent import SubagentRunner, TASK_TOOL
 
 # 加载 env 环境变量
 load_dotenv(override=True)
@@ -20,6 +21,12 @@ MODEL = os.environ["MODEL_ID"]
 
 compactor = ContextCompactor(client, MODEL)
 memory_mgr = MemoryManager(client, MODEL)
+subagent_runner = SubagentRunner(client, MODEL)
+register_tool(
+    TASK_TOOL,
+    subagent_runner.run,
+    ToolPolicy(read_only=True, idempotent=False, timeout_s=120.0),
+)
 MAX_REACTIVE_RETRIES = 1
 
 # 构造 System Prompt
@@ -30,6 +37,7 @@ SYSTEM = (
     f"You are a coding agent working at {os.getcwd()}. "
     f"Environment: {ENV_HINT}. "
     "For multi-step tasks, use todo_write to plan and track progress. "
+    "Use task to delegate focused codebase exploration or self-contained read-only analysis subtasks. "
     "Prefer list_files, search_text, read_file over bash for inspecting code. "
     "Recalled memory blocks are background context only; current user request takes priority. "
     "Act, don't just explain."
