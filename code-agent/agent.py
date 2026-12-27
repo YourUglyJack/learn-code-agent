@@ -1,7 +1,9 @@
 import os
 import time
+import sys
 from openai_adapter import Anthropic
 from dotenv import load_dotenv
+from pathlib import Path
 
 from tools import registry
 from runtime import AgentRuntime
@@ -10,6 +12,7 @@ from memory import MemoryManager
 from hooks import trigger_hook
 from todowrite import TodoManager, TodoWriteTool
 from subagent import SubagentRunner, TaskTool
+from mcp_client import load_mcp_servers
 
 # 加载 env 环境变量
 load_dotenv(override=True)
@@ -26,6 +29,24 @@ todo_mgr = TodoManager()
 subagent_runner = SubagentRunner(client, MODEL)
 registry.register(TodoWriteTool(todo_mgr))
 registry.register(TaskTool(subagent_runner))
+
+MCP_SERVERS = {
+    "docs": {
+        "transport": "stdio",
+        "command": [sys.executable, str(Path(__file__).resolve().parent / "mcp_client.py"), "--server"],
+        "readonly_tools": ["get_project_stats", "search_docs"],
+    },
+    # 以后接入真实外部 HTTP MCP Server 时，只需取消注释填上 URL 与环境变量名即可：
+    # "github": {
+    #     "transport": "http",
+    #     "url": "https://api.githubcopilot.com/mcp/",
+    #     "token_env": "GITHUB_TOKEN",
+    #     "readonly_tools": ["search_repositories", "get_issue"],
+    # },
+}
+mcp_clients = load_mcp_servers(MCP_SERVERS, registry, verbose=False)
+
+
 MAX_REACTIVE_RETRIES = 1
 
 # 构造 System Prompt
