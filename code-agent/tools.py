@@ -207,15 +207,17 @@ def run_read_file(path: str, start_line: int = 1, limit: Optional[int] = 200) ->
         if not file_path.exists() or not file_path.is_file():
             return f"Error: File not found: {path}"
         lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
         start_idx = max(0, start_line - 1)
-        end_idx = start_idx + limit if limit else len(lines)
-        numbered = [
+        end_idx = min(total, start_idx + limit) if limit else total
+        header = f"[File: {path} | Total lines: {total} | Showing lines {start_idx + 1}-{end_idx}]"
+        numbered = [header] + [
             f"{i}: {line}"
             for i, line in enumerate(lines[start_idx:end_idx], start=start_idx + 1)
         ]
-        if end_idx < len(lines):
-            numbered.append(f"... ({len(lines) - end_idx} more lines; use start_line={end_idx + 1})")
-        return "\n".join(numbered) if numbered else "(empty file)"
+        if end_idx < total:
+            numbered.append(f"... ({total - end_idx} more lines; use start_line={end_idx + 1})")
+        return "\n".join(numbered) if total else f"[File: {path} | Total lines: 0] (empty file)"
     except Exception as e:
         return f"Error: {e}"
 

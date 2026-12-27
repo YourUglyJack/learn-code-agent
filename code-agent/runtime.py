@@ -39,6 +39,11 @@ class AgentRuntime:
         self.max_repeat_calls = 3
         self.turns = 0
         self.total_tokens = 0
+        self.total_input_tokens = 0
+        self.total_cached_tokens = 0
+        self.last_input_tokens = 0
+        self.last_output_tokens = 0
+        self.last_cached_tokens = 0
         self.recent_calls: list = []
         
         
@@ -75,11 +80,27 @@ class AgentRuntime:
         return None
 
     def record_usage(self, resp: Any) -> None:
+        """记录本轮与累计的 input / output / Prompt Cache 命中 Token。"""
         usage = getattr(resp, "usage", None)
         if usage:
-            self.total_tokens += (getattr(usage, "input_tokens", 0) or 0) + (
-                getattr(usage, "output_tokens", 0) or 0
-            )
+            in_tok = getattr(usage, "input_tokens", 0) or 0
+            out_tok = getattr(usage, "output_tokens", 0) or 0
+            cached_tok = getattr(usage, "cached_tokens", 0) or getattr(usage, "cache_read_input_tokens", 0) or 0
+            self.last_input_tokens = in_tok
+            self.last_output_tokens = out_tok
+            self.last_cached_tokens = cached_tok
+            self.total_input_tokens += in_tok
+            self.total_cached_tokens += cached_tok
+            self.total_tokens += in_tok + out_tok
+
+    def log_llm_turn(self, llm_ms: int) -> None:
+        """打印每轮 LLM 推理延迟与 Prompt Cache 命中率，用于量化验证缓存优化效果。"""
+        hit_pct = (self.last_cached_tokens * 100 // self.last_input_tokens) if self.last_input_tokens else 0
+        print(
+            f"\033[36m[LLM] req={self.request_id} | turn={self.turns} | llm_ms={llm_ms} | "
+            f"in={self.last_input_tokens} | cached={self.last_cached_tokens} ({hit_pct}%) | "
+            f"out={self.last_output_tokens}\033[0m"
+        )
 
     def log_event(
         self,

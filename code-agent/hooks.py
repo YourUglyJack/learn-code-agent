@@ -36,7 +36,7 @@ def context_inject_hook(query: str) -> Optional[str]:
 
 def log_tool_use_hook(block: Any) -> Optional[str]:
     safe_args = redact_args(block.input if isinstance(block.input, dict) else {})
-    print(f"\033[90m[HOOK] PreToolUse: id={block.id} tool_name={block.name} tool_args={safe_args}\033[0m")
+    print(f"\033[90m[HOOK] PreToolUse: id={block.id} tool={block.name} args={safe_args}\033[0m")
     
     log_path = Path("/tmp/mini-agent-state/tool_use.jsonl")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,6 +99,6 @@ def summary_hook(messages: list) -> Optional[str]:
 
 # 把 4 个回调挂到对应生命周期事件
 register_hook("UserPromptSubmit", context_inject_hook)
-register_hook("PreToolUse", log_tool_use_hook)
+# register_hook("PreToolUse", log_tool_use_hook)
 register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)

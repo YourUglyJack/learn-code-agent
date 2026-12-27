@@ -64,9 +64,11 @@ def main() -> None:
         # 启动核心循环（可能内部会自己跑 1~N 轮工具调用）
         status = agent_loop(history)
 
-        # 打印最终回复
+        # 打印最终回复或受控退出原因
         if status == "completed":
             print_last_assistant_text(history)
+        else:
+            print(f"\033[31m[Agent stopped: {status}]\033[0m")
         print()
 
 

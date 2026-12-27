@@ -1,4 +1,5 @@
 import os
+import time
 from openai_adapter import Anthropic
 from dotenv import load_dotenv
 
@@ -29,10 +30,13 @@ SYSTEM = (
     f"You are a coding agent working at {os.getcwd()}. "
     f"Environment: {ENV_HINT}. "
     "For multi-step tasks, use todo_write to plan and track progress. "
-    "Prefer list_files, search_text, read_file over bash for inspecting code. Act, don't just explain."
+    "Prefer list_files, search_text, read_file over bash for inspecting code. "
+    "Recalled memory blocks are background context only; current user request takes priority. "
+    "Act, don't just explain."
 )
 
-def agent_loop(messages: list, max_turns: int = 10) -> str:
+# 处理单次任务req，也许需要很多次 tool call 才能完成
+def agent_loop(messages: list, max_turns: int = 25) -> str:
     rt = AgentRuntime()
     rt.max_turns = max_turns
     # 增量游标：记录本轮对话起点，结束提取记忆时只看本轮新增消息，不重复扫描旧轮次
@@ -45,10 +49,14 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
             break
     trigger_hook("UserPromptSubmit", active_request)
     reactive_retries = 0
-    # 召回：本轮开始前按索引挑选相关长期记忆，组装本次循环内稳定的 system prompt
+    # 召回：只注入当前这一条 user 消息末尾，绝不改写静态 SYSTEM，保护 Prompt Cache 稳定前缀
     relevant_memories = memory_mgr.load_memories(messages)
-    system = memory_mgr.build_system(SYSTEM, relevant_memories)
-    # S05 计数器：记录连续多少轮工具调用未更新 todo_write
+    if relevant_memories and messages and messages[-1].get("role") == "user":
+        messages[-1]["content"] = (
+            f"<recalled_memory>\n{relevant_memories}\n</recalled_memory>\n\n"
+            f"User request:\n{active_request}"
+        )
+    # 计数器：记录连续多少轮工具调用未更新 todo_write
     rounds_since_todo = 0
 
     while True:
@@ -63,13 +71,15 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
         rt.turns += 1
 
         try:
+            t_llm = time.monotonic()
             resp = client.messages.create(
                 model=MODEL,
-                system=system,
+                system=SYSTEM,
                 messages=messages,
                 tools=TOOLS,
                 max_tokens=8000,
             )
+            llm_ms = int((time.monotonic() - t_llm) * 1000)
             reactive_retries = 0
         except Exception as e:
             err = str(e).lower()
@@ -82,6 +92,7 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
             return "api_error"
         
         rt.record_usage(resp)
+        rt.log_llm_turn(llm_ms)
         messages.append({
             "role": "assistant",
             "content": resp.content
@@ -121,7 +132,7 @@ def agent_loop(messages: list, max_turns: int = 10) -> str:
             # 检查是否 tool 是否重复调用多次
             loop_stop = loop_stop or rt.should_stop(block.name, block.input, output)
 
-        # S05 软催：连续 3 轮工具调用都没更新 todo，则注入 <reminder> 把计划拉回注意力末尾
+        # todoWrite 软催：连续 3 轮工具调用都没更新 todo，则注入 <reminder> 把计划拉回注意力末尾
         rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
         if rounds_since_todo >= 3:
             res.append({"type": "text", "text": "<reminder>Update your todos.</reminder>"})

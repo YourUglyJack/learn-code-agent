@@ -33,9 +33,10 @@ class ToolUseBlock:
 
 @dataclass
 class Usage:
-    """模拟 Anthropic 的 token 统计对象（方便后续 Day 2/3 做预算统计）。"""
+    """模拟 Anthropic 的 token 统计对象（含 Prompt Cache 命中统计）。"""
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_tokens: int = 0
 
 
 @dataclass
@@ -199,9 +200,16 @@ class _MessagesResource:
                 )
 
         stop_reason = "tool_use" if msg.tool_calls else "end_turn"
+        details = getattr(resp.usage, "prompt_tokens_details", None)
+        cached = (
+            (details.get("cached_tokens", 0) if isinstance(details, dict) else getattr(details, "cached_tokens", 0))
+            if details
+            else 0
+        ) or 0
         usage_obj = Usage(
             input_tokens=getattr(resp.usage, "prompt_tokens", 0) or 0,
             output_tokens=getattr(resp.usage, "completion_tokens", 0) or 0,
+            cached_tokens=cached,
         )
         return MessageResponse(content=blocks, stop_reason=stop_reason, usage=usage_obj)
 
